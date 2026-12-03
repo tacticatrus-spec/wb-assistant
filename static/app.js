@@ -37,6 +37,23 @@ async function confirmPrices(ids,mode,value){
   const x=await api('/api/cards/bulk',{method:'POST',body:JSON.stringify({...body,preview_token:p.preview_token,confirmation_phrase:p.confirmation_phrase})});toast(x.message);bulkSelected.clear();$('bulkValue').value='';await load();
  }catch(e){toast(e.message,true)}finally{dlg?.remove();priceBusy=false;}
 }
+function priceTargetState(){const all=$('priceTarget').value==='all';$('pricePrefix').disabled=all;if(all)$('pricePrefix').value='';}
+async function previewQuickPrice(){
+ const mode=$('priceMode').value,value=$('priceValue').value.trim();
+ if(!value)return toast('Введите цену или процент',true);
+ const prefix=$('priceTarget').value==='prefix'?$('pricePrefix').value.trim():'';
+ if($('priceTarget').value==='prefix'&&!prefix)return toast('Введите начало артикула',true);
+ const ids=(data.products||[]).filter(p=>!prefix||String(p.vendor_code||'').startsWith(prefix)).map(p=>p.nm_id);
+ if(!ids.length)return toast('По этому префиксу карточек не найдено',true);
+ await confirmPrices(ids,mode,value);
+}
+async function checkLatestPriceUpload(){
+ const button=$('checkPriceUpload');if(button)button.disabled=true;
+ try{
+  const x=await api('/api/prices/uploads/latest/check',{method:'POST'});toast(x.message,!x.terminal);
+  if(x.terminal){await load();if(x.failed?.length||x.missing?.length){const lines=[...(x.failed||[]).map(y=>`WB ${y.nm_id}: ${y.reason}`),...(x.missing||[]).map(id=>`WB ${id}: WB не прислал результат`)].slice(0,20);alert(x.message+'\n\n'+lines.join('\n'));}}
+ }catch(e){toast(e.message,true)}finally{if(button)button.disabled=false;}
+}
 function visibleBulk(){let q=($('bulkSearch')?.value||'').trim().toLowerCase();return (data.products||[]).filter(p=>!q||`${p.name} ${p.vendor_code} ${p.nm_id}`.toLowerCase().includes(q))}
 function renderBulk(){if(!$('bulkBody'))return;let rows=visibleBulk();$('bulkBody').innerHTML=rows.map(p=>`<tr><td><input class="bulkcheck" type="checkbox" data-id="${p.nm_id}" ${bulkSelected.has(p.nm_id)?'checked':''} onchange="toggleBulk(${p.nm_id},this.checked)"></td><td class="name">${p.image?`<img src="${esc(p.image)}">`:''}<b>${esc(p.name)}</b><br><small>${esc(p.vendor_code)} · WB ${p.nm_id}</small></td><td>${esc(p.brand||'—')}</td><td>${money(p.price)}</td><td>${Number(p.discount||0)}%</td><td>${p.stock}</td><td class="desc">${esc((p.description||'').slice(0,180))}${(p.description||'').length>180?'…':''}</td></tr>`).join('')||'<tr><td colspan="7" class="hint">Карточки не найдены</td></tr>';$('selectedCount').textContent='Выбрано: '+bulkSelected.size}
 function toggleBulk(id,on){on?bulkSelected.add(id):bulkSelected.delete(id);$('selectedCount').textContent='Выбрано: '+bulkSelected.size}
