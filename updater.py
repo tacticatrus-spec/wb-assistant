@@ -51,7 +51,7 @@ def wait_then_restart(parent_pid: str | None):
             pass
         if os.name == "nt":
             subprocess.Popen(["cmd", "/c", "start", "", str(APP_DIR / "run.bat")], cwd=APP_DIR,
-                             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
+                             creationflags=subprocess.CREATE_NO_WINDOW)
         else:
             subprocess.Popen([sys.executable, str(APP_DIR / "app.py")], cwd=APP_DIR,
                              start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

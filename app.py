@@ -745,7 +745,7 @@ def update_install():
             return jsonify(ok=False,message="Нет доступного обновления"),409
         updater=APP_DIR/"updater.py"
         kwargs={"cwd":str(APP_DIR),"env":{**os.environ,"WB_UPDATE_PARENT_PID":str(os.getpid()),"WB_UPDATE_TARGET":latest}}
-        if os.name=="nt": kwargs["creationflags"]=subprocess.CREATE_NO_WINDOW|subprocess.DETACHED_PROCESS
+        if os.name=="nt": kwargs["creationflags"]=subprocess.CREATE_NO_WINDOW
         subprocess.Popen([sys.executable,str(updater)],**kwargs)
         return jsonify(ok=True,message=f"Обновление {latest} подготовлено. Программа перезапустится автоматически.")
     except Exception as e:
