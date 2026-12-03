@@ -28,7 +28,7 @@ BACKUP_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "wb_assistant.db"
 RECOVERY_FILE = APP_DIR / "recovery_remaining_26.json"
 SERVICE = "WBAssistantFinal"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/tacticatrus-spec/wb-assistant/main/update.json"
 HOSTS = {
     "content": "https://content-api.wildberries.ru",
@@ -111,6 +111,11 @@ def init_db():
           vendor_code TEXT, operation TEXT NOT NULL, old_card_json TEXT NOT NULL,
           new_card_json TEXT, status TEXT DEFAULT 'pending', created_at TEXT NOT NULL,
           restored_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS price_uploads(
+          upload_id INTEGER PRIMARY KEY, planned_json TEXT NOT NULL, status INTEGER,
+          total_count INTEGER DEFAULT 0, success_count INTEGER DEFAULT 0,
+          result_json TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
         );
         """)
         cols = {x[1] for x in c.execute("PRAGMA table_info(products)")}
@@ -260,8 +265,38 @@ class WB:
             self.call("content", "/content/v2/cards/update", "POST", cards[i:i+100])
 
     def update_prices(self, items):
+        uploads=[]
         for i in range(0, len(items), 1000):
-            self.call("prices", "/api/v2/upload/task", "POST", {"data":items[i:i+1000]})
+            response=self.call("prices", "/api/v2/upload/task", "POST", {"data":items[i:i+1000]})
+            if response.get("error"):
+                raise WBError(response.get("errorText") or "WB отклонил загрузку цен")
+            data=response.get("data") or {}
+            upload_id=data.get("id") or data.get("uploadID") or response.get("uploadID")
+            if not upload_id:
+                raise WBError("WB принял запрос без номера загрузки. Проверьте цены в кабинете и не отправляйте его повторно вслепую")
+            uploads.append({"upload_id":int(upload_id),"items":items[i:i+1000],"already_exists":bool(data.get("alreadyExists"))})
+        return uploads
+
+    def price_upload(self, upload_id):
+        state=self.call("prices","/api/v2/history/tasks",params={"uploadID":int(upload_id)})
+        summary=state.get("data") or {}
+        if state.get("error"):
+            raise WBError(state.get("errorText") or "WB не вернул статус загрузки цен")
+        status=summary.get("status")
+        terminal=status in (3,4,5,6)
+        history=[]
+        if terminal:
+            offset=0
+            while True:
+                response=self.call("prices","/api/v2/history/goods/task",params={"uploadID":int(upload_id),"limit":1000,"offset":offset})
+                data=response.get("data") or {}
+                if response.get("error"):
+                    raise WBError(response.get("errorText") or "Не удалось получить результаты по товарам")
+                page=data.get("historyGoods") or []
+                history.extend(page)
+                if len(page)<1000: break
+                offset+=len(page)
+        return {"summary":summary,"history":history,"terminal":terminal}
 
 
 def notify(text):
@@ -558,16 +593,72 @@ def cards_bulk():
                 c.execute("UPDATE card_backups SET status='applied' WHERE batch_id=?",(batch_id,))
         elif plan["kind"]=="prices":
             api=WB()
-            api.update_prices(plan["items"])
-            with db() as c:c.executemany("UPDATE products SET price=?,discount=? WHERE nm_id=?",plan["updates"])
+            uploads=api.update_prices(plan["items"])
+            now=datetime.now().isoformat(timespec="seconds")
+            with db() as c:
+                for upload in uploads:
+                    planned={"updates":plan["updates"],"items":upload["items"]}
+                    c.execute("""INSERT INTO price_uploads(upload_id,planned_json,status,total_count,success_count,result_json,created_at,updated_at)
+                                 VALUES(?,?,NULL,0,0,'{}',?,?)
+                                 ON CONFLICT(upload_id) DO UPDATE SET planned_json=excluded.planned_json,updated_at=excluded.updated_at""",
+                              (upload["upload_id"],json.dumps(planned,ensure_ascii=False),now,now))
         else:
             with db() as c:c.execute(f"UPDATE products SET {operation}=? WHERE nm_id IN ({marks})",[plan["numeric"],*ids])
-        log(f"Массовое изменение «{operation}»: {len(rows)} карточек")
+        if plan["kind"]=="prices":
+            upload_ids=[str(u["upload_id"]) for u in uploads]
+            message=f"WB принял задачу №{', '.join(upload_ids)} для {len(rows)} карточек. Это ещё не подтверждение изменения: нажмите «Проверить результат WB» через минуту."
+            log(f"WB принял изменение цен: задача №{', '.join(upload_ids)}; карточек — {len(rows)}")
+        else:
+            message=f"Изменено карточек: {len(rows)}. База и JSON-архив сохранены"
+            log(f"Массовое изменение «{operation}»: {len(rows)} карточек")
         notify(f"WB Assistant: массово изменено карточек — {len(rows)}")
         return jsonify(ok=True,count=len(rows),backup=backup_file.name,snapshot=snapshot_file.name,
-                       message=f"Изменено карточек: {len(rows)}. База и JSON-архив сохранены")
+                       message=message,upload_ids=upload_ids if plan["kind"]=="prices" else [])
     except Exception as e:
         log(f"Массовое изменение: {e}","error")
+        return jsonify(ok=False,message=str(e)),400
+
+
+@app.post("/api/prices/uploads/latest/check")
+def price_upload_check_latest():
+    try:
+        with db() as c: row=c.execute("SELECT * FROM price_uploads ORDER BY created_at DESC LIMIT 1").fetchone()
+        if not row: return jsonify(ok=False,message="В программе ещё нет отправок цен для проверки"),404
+        result=WB().price_upload(row["upload_id"])
+        summary=result["summary"]; history=result["history"]
+        status=summary.get("status")
+        planned=json.loads(row["planned_json"] or "{}")
+        expected={int(x[2]):(float(x[0]),float(x[1])) for x in planned.get("updates",[])}
+        entries={}
+        for item in history:
+            nm=int(item.get("nmID") or item.get("nmId") or 0)
+            if nm: entries.setdefault(nm,[]).append(item)
+        applied=[]; failed=[]; missing=[]
+        if result["terminal"]:
+            with db() as c:
+                for nm,(price,discount) in expected.items():
+                    details=entries.get(nm,[])
+                    if details and all(int(x.get("status") or 0)==2 for x in details):
+                        c.execute("UPDATE products SET price=?,discount=?,updated_at=? WHERE nm_id=?",
+                                  (price,discount,datetime.now().isoformat(timespec="seconds"),nm)); applied.append(nm)
+                    elif details:
+                        reasons=[str(x.get("errorText") or "Ошибка WB") for x in details if int(x.get("status") or 0)!=2]
+                        failed.append({"nm_id":nm,"reason":"; ".join(dict.fromkeys(reasons)) or "Результат не подтверждён"})
+                    else: missing.append(nm)
+                payload={"summary":summary,"applied":applied,"failed":failed,"missing":missing}
+                now=datetime.now().isoformat(timespec="seconds")
+                c.execute("UPDATE price_uploads SET status=?,total_count=?,success_count=?,result_json=?,updated_at=? WHERE upload_id=?",
+                          (status,int(summary.get("overAllGoodsNumber") or 0),int(summary.get("successGoodsNumber") or 0),json.dumps(payload,ensure_ascii=False),now,row["upload_id"]))
+        else:
+            payload={"summary":summary,"terminal":False}
+            with db() as c:c.execute("UPDATE price_uploads SET status=?,result_json=?,updated_at=? WHERE upload_id=?",
+                                      (status,json.dumps(payload,ensure_ascii=False),datetime.now().isoformat(timespec="seconds"),row["upload_id"]))
+        if not result["terminal"]:
+            return jsonify(ok=True,terminal=False,upload_id=row["upload_id"],status=status,message=f"WB ещё обрабатывает задачу №{row['upload_id']}. Повторите проверку позже; новую отправку пока не делайте.")
+        message=f"Задача №{row['upload_id']}: подтверждено {len(applied)} карточек, с ошибкой {len(failed)}, без результата {len(missing)}."
+        return jsonify(ok=True,terminal=True,upload_id=row["upload_id"],status=status,applied=applied,failed=failed,missing=missing,message=message)
+    except Exception as e:
+        log(f"Проверка загрузки цен: {e}","error")
         return jsonify(ok=False,message=str(e)),400
 
 
